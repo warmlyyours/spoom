@@ -9,11 +9,15 @@ module Spoom
     def initialize
       super
       @leading_comments = {} #: Hash[Integer, Array[Prism::Comment]]
+      @trailing_comments = {} #: Hash[Integer, Array[Prism::Comment]]
+      @comments_attached = false #: bool
     end
 
     #: (Prism::Node? node) -> void
     def visit(node)
-      @leading_comments.clear if node.is_a?(Prism::ProgramNode)
+      if node && Prism::VERSION.to_i >= 2 && (node.is_a?(Prism::ProgramNode) || !@comments_attached)
+        attach_comments(node)
+      end
       super
     end
 
@@ -28,17 +32,13 @@ module Spoom
     def trailing_comments(node)
       return node.location.trailing_comments if Prism::VERSION.to_i < 2
 
-      node.comments.select { |comment| comment.location.start_line == node.location.end_line }
+      @trailing_comments.fetch(node.node_id, [])
     end
 
     # @override
     #: (Prism::Node node) -> void
     def visit_child_nodes(node)
-      children = node.child_nodes.compact
-      if Prism::VERSION.to_i >= 2 && node.is_a?(Prism::StatementsNode) && (first = children.first)
-        @leading_comments[first.node_id] = node.comments
-      end
-      children.each { |child| visit(child) }
+      node.child_nodes.compact.each { |child| visit(child) }
     end
 
     # @override
@@ -642,12 +642,6 @@ module Spoom
     end
 
     # @override
-    #: (Prism::MissingNode node) -> void
-    def visit_missing_node(node)
-      visit_child_nodes(node)
-    end
-
-    # @override
     #: (Prism::ModuleNode node) -> void
     def visit_module_node(node)
       visit_child_nodes(node)
@@ -927,6 +921,33 @@ module Spoom
     #: (Prism::YieldNode node) -> void
     def visit_yield_node(node)
       visit_child_nodes(node)
+    end
+
+    private
+
+    # Prism 2 attaches each comment to the innermost node around it. Spread those
+    # over the node's children the way Prism 1's attach_comments! did: a comment
+    # after code on its line trails the child before it, any other comment leads
+    # the child after it, and a comment with no such child stays on the node.
+    #: (Prism::Node root) -> void
+    def attach_comments(root)
+      @leading_comments.clear
+      @trailing_comments.clear
+      @comments_attached = true
+      queue = [root]
+      while (node = queue.shift)
+        children = node.compact_child_nodes.sort_by { |child| child.location.start_offset }
+        queue.concat(children)
+        node.comments.each do |comment|
+          preceding = children.reverse_each.find { |child| child.location.end_offset <= comment.location.start_offset }
+          following = children.find { |child| child.location.start_offset >= comment.location.end_offset }
+          if preceding && (comment.trailing? || !following)
+            (@trailing_comments[preceding.node_id] ||= []) << comment
+          else
+            (@leading_comments[(following || node).node_id] ||= []) << comment
+          end
+        end
+      end
     end
   end
 end
